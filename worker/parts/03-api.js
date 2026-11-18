@@ -4,6 +4,66 @@ function readCookie(request, name) {
   return part ? decodeURIComponent(part.slice(name.length + 1)) : "";
 }
 
+function randomSessionToken() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+async function firebaseUser(idToken) {
+  if (!idToken) return null;
+  const response = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${FIREBASE_API_KEY}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ idToken }),
+  });
+  if (!response.ok) return null;
+  const data = await response.json();
+  const user = data.users?.[0];
+  return user?.localId && user?.email ? { id: user.localId, email: user.email.toLowerCase() } : null;
+}
+
+async function handleAuthApi(request, env, path) {
+  if (path === "/api/auth/check-email" && request.method === "POST") {
+    const body = await request.json();
+    const email = String(body.email || "").trim().toLowerCase();
+    const allowed = await env.DB.prepare("SELECT email FROM site_admins WHERE email=? COLLATE NOCASE").bind(email).first();
+    return allowed ? responseJson({ ok: true }) : responseJson({ error: "Questa e-mail non è ancora autorizzata dal proprietario." }, 403);
+  }
+
+  if (path === "/api/auth/session" && request.method === "POST") {
+    const body = await request.json();
+    const user = await firebaseUser(String(body.idToken || ""));
+    if (!user) return responseJson({ error: "Credenziali non valide." }, 401);
+    const allowed = await env.DB.prepare("SELECT email FROM site_admins WHERE email=? COLLATE NOCASE").bind(user.email).first();
+    if (!allowed) return responseJson({ error: "Questa e-mail non è autorizzata ad amministrare il sito." }, 403);
+    const token = randomSessionToken();
+    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    await env.DB.prepare("DELETE FROM admin_sessions WHERE expires_at<=?").bind(new Date().toISOString()).run();
+    await env.DB.prepare("INSERT INTO admin_sessions (token_hash,firebase_uid,email,expires_at) VALUES (?,?,?,?)")
+      .bind(await digest(token), user.id, user.email, expiresAt).run();
+    return new Response(JSON.stringify({ ok: true, email: user.email }), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "set-cookie": `admin_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000`,
+      },
+    });
+  }
+
+  if (path === "/api/auth/logout" && request.method === "POST") {
+    const token = readCookie(request, "admin_session");
+    if (token) await env.DB.prepare("DELETE FROM admin_sessions WHERE token_hash=?").bind(await digest(token)).run();
+    return new Response(JSON.stringify({ ok: true }), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "set-cookie": "admin_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+      },
+    });
+  }
+
+  return responseJson({ error: "Endpoint non trovato" }, 404);
+}
+
 async function hasGalleryAccess(request, gallery) {
   if (!gallery.password_hash) return true;
   const token = readCookie(request, `gallery_${gallery.slug}`);
@@ -243,14 +303,11 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     try {
+      if (path.startsWith("/api/auth/")) return await handleAuthApi(request, env, path);
       if (path.startsWith("/api/admin/")) return await handleAdminApi(request, env, path);
       if (path === "/admin") {
-        const user = currentUser(request);
-        let page = adminLoginPage();
-        if (user.id) {
-          const admin = await env.DB.prepare("SELECT email FROM site_admins WHERE email = ? COLLATE NOCASE").bind(user.email).first();
-          page = admin ? adminPageV3(user) : adminDeniedPage(user);
-        }
+        const user = await currentUser(request, env);
+        const page = user.id ? adminPageV3(user) : adminLoginPage();
         return new Response(page, {
           headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
         });

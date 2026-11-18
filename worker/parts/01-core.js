@@ -9,19 +9,25 @@ const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (character)
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 })[character]);
 
-const currentUser = (request) => ({
-  id: request.headers.get("oai-authenticated-user-id") || "",
-  email: request.headers.get("oai-authenticated-user-email") || "",
-});
+const FIREBASE_API_KEY = "AIzaSyDow_4UdeQxVatDRN4TRYB_dIAzzIPIf8c";
 
-function requireUser(request) {
-  const user = currentUser(request);
+async function currentUser(request, env) {
+  const token = readCookie(request, "admin_session");
+  if (!token) return { id: "", email: "" };
+  const session = await env.DB.prepare("SELECT firebase_uid,email,expires_at FROM admin_sessions WHERE token_hash=?")
+    .bind(await digest(token)).first();
+  if (!session || session.expires_at <= new Date().toISOString()) return { id: "", email: "" };
+  return { id: session.firebase_uid, email: session.email };
+}
+
+async function requireUser(request, env) {
+  const user = await currentUser(request, env);
   if (!user.id) throw new Response("Autenticazione richiesta", { status: 401 });
   return user;
 }
 
 async function requireAdmin(request, env) {
-  const user = requireUser(request);
+  const user = await requireUser(request, env);
   const admin = await env.DB.prepare("SELECT email FROM site_admins WHERE email = ? COLLATE NOCASE")
     .bind(user.email).first();
   if (!admin) throw new Response(JSON.stringify({ error: "Questo account non è autorizzato." }), {
