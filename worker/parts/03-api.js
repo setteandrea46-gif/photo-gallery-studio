@@ -154,6 +154,31 @@ async function handleAdminApi(request, env, path) {
     return responseJson(result.results || []);
   }
 
+  const introVideoMatch = path.match(/^\/api\/admin\/galleries\/([^/]+)\/intro-video$/);
+  if (introVideoMatch && request.method === "PUT") {
+    const gallery = await env.DB.prepare("SELECT id,intro_video_key FROM galleries WHERE id=?").bind(introVideoMatch[1]).first();
+    if (!gallery) return responseJson({ error: "Evento non trovato." }, 404);
+    const form = await request.formData();
+    const video = form.get("video");
+    if (!(video instanceof File) || !video.size) return responseJson({ error: "Scegli un video." }, 400);
+    if (!["video/mp4", "video/webm", "video/quicktime"].includes(video.type) || video.size > 90 * 1024 * 1024) {
+      return responseJson({ error: "Usa un video MP4, WebM o MOV fino a 90 MB." }, 400);
+    }
+    const key = `videos/${gallery.id}/${crypto.randomUUID()}-${makeSlug(video.name) || "intro-video"}`;
+    await env.BUCKET.put(key, video.stream(), { httpMetadata: { contentType: video.type } });
+    await env.DB.prepare("UPDATE galleries SET intro_video_key=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(key, gallery.id).run();
+    if (gallery.intro_video_key) await env.BUCKET.delete(gallery.intro_video_key);
+    return responseJson({ ok: true, intro_video_key: key });
+  }
+
+  if (introVideoMatch && request.method === "DELETE") {
+    const gallery = await env.DB.prepare("SELECT id,intro_video_key FROM galleries WHERE id=?").bind(introVideoMatch[1]).first();
+    if (!gallery) return responseJson({ error: "Evento non trovato." }, 404);
+    await env.DB.prepare("UPDATE galleries SET intro_video_key=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(gallery.id).run();
+    if (gallery.intro_video_key) await env.BUCKET.delete(gallery.intro_video_key);
+    return responseJson({ ok: true });
+  }
+
   if (path === "/api/admin/galleries" && request.method === "POST") {
     const body = await request.json();
     const title = String(body.title || "").trim();
@@ -320,7 +345,7 @@ export default {
       if (adminMediaMatch) {
         await requireAdmin(request, env);
         const key = decodeURIComponent(adminMediaMatch[1]);
-        if (!key.startsWith("galleries/") && !key.startsWith("polaroids/")) return new Response("Not found", { status: 404 });
+        if (!key.startsWith("galleries/") && !key.startsWith("polaroids/") && !key.startsWith("videos/")) return new Response("Not found", { status: 404 });
         const object = await env.BUCKET.get(key);
         if (!object) return new Response("Not found", { status: 404 });
         return new Response(object.body, { headers: { "content-type": object.httpMetadata?.contentType || "application/octet-stream", "cache-control": "private, max-age=300" } });
@@ -358,6 +383,21 @@ export default {
         const headers = { "content-type": object.httpMetadata?.contentType || "application/octet-stream", "cache-control": "private, max-age=3600" };
         if (url.searchParams.get("download") === "1") headers["content-disposition"] = `attachment; filename="${String(key.split("/").pop() || "fotografia.jpg").replace(/"/g, "")}"`;
         return new Response(object.body, { headers });
+      }
+
+      const introVideoMatch = path.match(/^\/g\/([a-z0-9-]+)\/intro-video$/);
+      if (introVideoMatch) {
+        const gallery = await env.DB.prepare("SELECT * FROM galleries WHERE slug=?").bind(introVideoMatch[1]).first();
+        if (!gallery || !gallery.published || !gallery.intro_video_key || !(await hasGalleryAccess(request, gallery))) {
+          return new Response("Not found", { status: 404 });
+        }
+        const object = await env.BUCKET.get(gallery.intro_video_key);
+        if (!object) return new Response("Not found", { status: 404 });
+        return new Response(object.body, { headers: {
+          "content-type": object.httpMetadata?.contentType || "video/mp4",
+          "cache-control": gallery.password_hash ? "private, max-age=300" : "public, max-age=3600",
+          "accept-ranges": "bytes",
+        } });
       }
 
       const galleryZipMatch = path.match(/^\/g\/([a-z0-9-]+)\/photos\.zip$/);
