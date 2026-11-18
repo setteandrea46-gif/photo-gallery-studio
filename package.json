@@ -4,6 +4,10 @@
   "type": "module",
   "scripts": {
     "build": "bash scripts/build.sh",
-    "validate": "node scripts/validate-artifact.mjs"
+    "validate": "node scripts/validate-artifact.mjs",
+    "deploy:cloudflare": "wrangler pages deploy cloudflare-pages --project-name sito-ale"
+  },
+  "devDependencies": {
+    "wrangler": "^4.164.0"
   }
 }
