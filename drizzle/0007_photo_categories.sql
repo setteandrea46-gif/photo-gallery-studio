@@ -1,0 +1,1 @@
+ALTER TABLE photos ADD COLUMN category TEXT NOT NULL DEFAULT 'famiglia';

@@ -269,6 +269,16 @@ async function handleAdminApi(request, env, path) {
   }
 
   const photoMatch = path.match(/^\/api\/admin\/photos\/([^/]+)$/);
+  if (photoMatch && request.method === "PATCH") {
+    const body = await request.json();
+    const categories = ["famiglia", "ritratti", "balli", "torta", "amici-parenti"];
+    if (!categories.includes(body.category)) return responseJson({ error: "Sezione non valida." }, 400);
+    const photo = await env.DB.prepare("SELECT id FROM photos WHERE id=?").bind(photoMatch[1]).first();
+    if (!photo) return responseJson({ error: "Fotografia non trovata" }, 404);
+    await env.DB.prepare("UPDATE photos SET category=? WHERE id=?").bind(body.category, photo.id).run();
+    return responseJson({ ok: true });
+  }
+
   if (photoMatch && request.method === "DELETE") {
     const photo = await env.DB.prepare("SELECT id,gallery_id,storage_key FROM photos WHERE id=?").bind(photoMatch[1]).first();
     if (!photo) return responseJson({ error: "Fotografia non trovata" }, 404);
