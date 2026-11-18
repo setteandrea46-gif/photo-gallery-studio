@@ -353,7 +353,18 @@ export default {
         if (!item || !item.published || !(await hasGalleryAccess(request, item))) return new Response("Not found", { status: 404 });
         const object = await env.BUCKET.get(key);
         if (!object) return new Response("Not found", { status: 404 });
-        return new Response(object.body, { headers: { "content-type": object.httpMetadata?.contentType || "application/octet-stream", "cache-control": "private, max-age=3600" } });
+        const headers = { "content-type": object.httpMetadata?.contentType || "application/octet-stream", "cache-control": "private, max-age=3600" };
+        if (url.searchParams.get("download") === "1") headers["content-disposition"] = `attachment; filename="${String(key.split("/").pop() || "fotografia.jpg").replace(/"/g, "")}"`;
+        return new Response(object.body, { headers });
+      }
+
+      const galleryZipMatch = path.match(/^\/g\/([a-z0-9-]+)\/photos\.zip$/);
+      if (galleryZipMatch) {
+        const item = await readGallery(env, galleryZipMatch[1], false);
+        if (!item || !item.download_enabled || !item.photos.length || !(await hasGalleryAccess(request, item))) {
+          return new Response("Download non disponibile", { status: 404 });
+        }
+        return polaroidZipResponse(env, item.photos, `${item.slug}-fotografie`);
       }
 
       const polaroidMediaMatch = path.match(/^\/polaroid-media\/([^/]+)$/);
