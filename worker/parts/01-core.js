@@ -72,6 +72,28 @@ async function readGallery(env, slug, includeHidden = false) {
   return { ...item, photos: photos.results || [], polaroids: polaroids.results || [] };
 }
 
+async function deleteGalleryWithFiles(env, galleryId) {
+  const photos = await env.DB.prepare("SELECT storage_key FROM photos WHERE gallery_id=?").bind(galleryId).all();
+  const polaroids = await env.DB.prepare("SELECT storage_key FROM polaroid_photos WHERE gallery_id=?").bind(galleryId).all();
+  for (const photo of [...(photos.results || []), ...(polaroids.results || [])]) await env.BUCKET.delete(photo.storage_key);
+  await env.DB.prepare("DELETE FROM photos WHERE gallery_id=?").bind(galleryId).run();
+  await env.DB.prepare("DELETE FROM polaroid_photos WHERE gallery_id=?").bind(galleryId).run();
+  await env.DB.prepare("DELETE FROM galleries WHERE id=?").bind(galleryId).run();
+}
+
+let lastExpiryCleanup = 0;
+async function cleanupExpiredGalleries(env) {
+  if (Date.now() - lastExpiryCleanup < 60_000) return;
+  lastExpiryCleanup = Date.now();
+  const dateParts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Rome", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date()).map((part) => [part.type, part.value]));
+  const today = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+  const expired = await env.DB.prepare("SELECT id FROM galleries WHERE event_expires_at IS NOT NULL AND event_expires_at < ?")
+    .bind(today).all();
+  for (const gallery of expired.results || []) await deleteGalleryWithFiles(env, gallery.id);
+}
+
 const crcTable = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {

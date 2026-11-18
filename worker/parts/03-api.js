@@ -160,16 +160,17 @@ async function handleAdminApi(request, env, path) {
     const gallerySlug = makeSlug(body.slug || title);
     if (!title || !gallerySlug) return responseJson({ error: "Titolo non valido" }, 400);
     const passwordHash = body.password ? await digest(String(body.password)) : null;
+    const eventExpiresAt = /^\d{4}-\d{2}-\d{2}$/.test(String(body.eventExpiresAt || "")) ? String(body.eventExpiresAt) : null;
     const existing = await env.DB.prepare("SELECT id FROM galleries WHERE slug=?").bind(gallerySlug).first();
     if (existing) {
-      await env.DB.prepare("UPDATE galleries SET title=?,description=?,event_date=?,published=?,download_enabled=?,password_hash=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
-        .bind(title, String(body.description || ""), body.eventDate || null, body.published ? 1 : 0,
-          body.downloadEnabled ? 1 : 0, passwordHash, existing.id).run();
+      await env.DB.prepare("UPDATE galleries SET title=?,description=?,event_date=?,event_expires_at=?,published=?,download_enabled=?,password_hash=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+        .bind(title, String(body.description || ""), body.eventDate || null, eventExpiresAt,
+          body.published ? 1 : 0, body.downloadEnabled ? 1 : 0, passwordHash, existing.id).run();
       return responseJson({ id: existing.id, slug: gallerySlug, reused: true });
     }
     const id = crypto.randomUUID();
-    await env.DB.prepare("INSERT INTO galleries (id,slug,title,description,event_date,published,download_enabled,password_hash,created_by) VALUES (?,?,?,?,?,?,?,?,?)")
-      .bind(id, gallerySlug, title, String(body.description || ""), body.eventDate || null,
+    await env.DB.prepare("INSERT INTO galleries (id,slug,title,description,event_date,event_expires_at,published,download_enabled,password_hash,created_by) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .bind(id, gallerySlug, title, String(body.description || ""), body.eventDate || null, eventExpiresAt,
         body.published ? 1 : 0, body.downloadEnabled ? 1 : 0, passwordHash, user.id).run();
     return responseJson({ id, slug: gallerySlug }, 201);
   }
@@ -184,8 +185,10 @@ async function handleAdminApi(request, env, path) {
     const conflict = await env.DB.prepare("SELECT id FROM galleries WHERE slug=? AND id<>?").bind(nextSlug, galleryMatch[1]).first();
     if (conflict) return responseJson({ error: "Questo slug è già usato da un altro evento." }, 409);
     const passwordHash = body.removePassword ? null : (body.password ? await digest(String(body.password)) : current.password_hash);
-    await env.DB.prepare("UPDATE galleries SET slug=?,title=?,description=?,event_date=?,published=?,download_enabled=?,password_hash=?,polaroid_expires_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+    const eventExpiresAt = body.eventExpiresAt === undefined ? current.event_expires_at : (/^\d{4}-\d{2}-\d{2}$/.test(String(body.eventExpiresAt || "")) ? String(body.eventExpiresAt) : null);
+    await env.DB.prepare("UPDATE galleries SET slug=?,title=?,description=?,event_date=?,event_expires_at=?,published=?,download_enabled=?,password_hash=?,polaroid_expires_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
       .bind(nextSlug, String(body.title ?? current.title), String(body.description ?? current.description), body.eventDate ?? current.event_date,
+        eventExpiresAt,
         body.published === undefined ? current.published : (body.published ? 1 : 0),
         body.downloadEnabled === undefined ? current.download_enabled : (body.downloadEnabled ? 1 : 0),
         passwordHash, body.polaroidExpiresAt === undefined ? current.polaroid_expires_at : (body.polaroidExpiresAt || null), galleryMatch[1]).run();
@@ -193,11 +196,7 @@ async function handleAdminApi(request, env, path) {
   }
 
   if (galleryMatch && request.method === "DELETE") {
-    const photos = await env.DB.prepare("SELECT storage_key FROM photos WHERE gallery_id=?").bind(galleryMatch[1]).all();
-    for (const photo of photos.results || []) await env.BUCKET.delete(photo.storage_key);
-    const polaroids = await env.DB.prepare("SELECT storage_key FROM polaroid_photos WHERE gallery_id=?").bind(galleryMatch[1]).all();
-    for (const photo of polaroids.results || []) await env.BUCKET.delete(photo.storage_key);
-    await env.DB.prepare("DELETE FROM galleries WHERE id=?").bind(galleryMatch[1]).run();
+    await deleteGalleryWithFiles(env, galleryMatch[1]);
     return responseJson({ ok: true });
   }
 
@@ -303,6 +302,9 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     try {
+      if (!path.startsWith("/media/") && !path.startsWith("/polaroid-media/") && !path.startsWith("/branding/")) {
+        await cleanupExpiredGalleries(env);
+      }
       if (path.startsWith("/api/auth/")) return await handleAuthApi(request, env, path);
       if (path.startsWith("/api/admin/")) return await handleAdminApi(request, env, path);
       if (path === "/admin") {
