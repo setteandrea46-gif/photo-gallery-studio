@@ -1,4 +1,3 @@
-ALTER TABLE photos ADD COLUMN thumbnail_key TEXT;
 ALTER TABLE photos ADD COLUMN deleted_at TEXT;
 ALTER TABLE polaroid_photos ADD COLUMN deleted_at TEXT;
 ALTER TABLE intro_photos ADD COLUMN deleted_at TEXT;
