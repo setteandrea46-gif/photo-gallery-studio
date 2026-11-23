@@ -60,6 +60,7 @@ const demoGallery = {
   polaroid_expires_at: null,
   photos: Array.from({ length: 36 }, (_, index) => ({ id: `demo-${index + 1}`, sort_order: index })),
   polaroids: [],
+  introPhotos: [],
 };
 
 async function readGallery(env, slug, includeHidden = false) {
@@ -69,17 +70,21 @@ async function readGallery(env, slug, includeHidden = false) {
     .bind(item.id).all();
   const polaroids = await env.DB.prepare("SELECT * FROM polaroid_photos WHERE gallery_id = ? ORDER BY sort_order, created_at")
     .bind(item.id).all();
-  return { ...item, photos: photos.results || [], polaroids: polaroids.results || [] };
+  const introPhotos = await env.DB.prepare("SELECT * FROM intro_photos WHERE gallery_id = ? ORDER BY sort_order, created_at")
+    .bind(item.id).all();
+  return { ...item, photos: photos.results || [], polaroids: polaroids.results || [], introPhotos: introPhotos.results || [] };
 }
 
 async function deleteGalleryWithFiles(env, galleryId) {
   const photos = await env.DB.prepare("SELECT storage_key FROM photos WHERE gallery_id=?").bind(galleryId).all();
   const polaroids = await env.DB.prepare("SELECT storage_key FROM polaroid_photos WHERE gallery_id=?").bind(galleryId).all();
+  const introPhotos = await env.DB.prepare("SELECT storage_key FROM intro_photos WHERE gallery_id=?").bind(galleryId).all();
   const gallery = await env.DB.prepare("SELECT intro_video_key FROM galleries WHERE id=?").bind(galleryId).first();
-  for (const photo of [...(photos.results || []), ...(polaroids.results || [])]) await env.BUCKET.delete(photo.storage_key);
+  for (const photo of [...(photos.results || []), ...(polaroids.results || []), ...(introPhotos.results || [])]) await env.BUCKET.delete(photo.storage_key);
   if (gallery?.intro_video_key) await env.BUCKET.delete(gallery.intro_video_key);
   await env.DB.prepare("DELETE FROM photos WHERE gallery_id=?").bind(galleryId).run();
   await env.DB.prepare("DELETE FROM polaroid_photos WHERE gallery_id=?").bind(galleryId).run();
+  await env.DB.prepare("DELETE FROM intro_photos WHERE gallery_id=?").bind(galleryId).run();
   await env.DB.prepare("DELETE FROM galleries WHERE id=?").bind(galleryId).run();
 }
 

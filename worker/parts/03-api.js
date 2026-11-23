@@ -149,6 +149,51 @@ async function handleAdminApi(request, env, path) {
     return responseJson({ ok: true });
   }
 
+  const introPhotosMatch = path.match(/^\/api\/admin\/galleries\/([^/]+)\/intro-photos$/);
+  if (introPhotosMatch && request.method === "GET") {
+    const result = await env.DB.prepare("SELECT * FROM intro_photos WHERE gallery_id=? ORDER BY sort_order,created_at")
+      .bind(introPhotosMatch[1]).all();
+    return responseJson(result.results || []);
+  }
+
+  if (path === "/api/admin/intro-photos" && request.method === "POST") {
+    const form = await request.formData();
+    const galleryId = String(form.get("galleryId") || "");
+    const files = form.getAll("files");
+    const gallery = await env.DB.prepare("SELECT id FROM galleries WHERE id=?").bind(galleryId).first();
+    if (!gallery || files.length < 1 || files.length > 25) return responseJson({ error: "Caricamento non valido (1–25 foto)." }, 400);
+    const maximum = await env.DB.prepare("SELECT COALESCE(MAX(sort_order),-1) maximum FROM intro_photos WHERE gallery_id=?").bind(galleryId).first();
+    let order = Number(maximum?.maximum ?? -1) + 1;
+    for (const file of files) {
+      if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 15 * 1024 * 1024) {
+        return responseJson({ error: "Sono accettate immagini JPG, PNG o WebP fino a 15 MB." }, 400);
+      }
+      const id = crypto.randomUUID();
+      const key = `intro-photos/${galleryId}/${id}-${makeSlug(file.name) || "intro"}`;
+      await env.BUCKET.put(key, file.stream(), { httpMetadata: { contentType: file.type } });
+      await env.DB.prepare("INSERT INTO intro_photos (id,gallery_id,storage_key,filename,mime_type,sort_order) VALUES (?,?,?,?,?,?)")
+        .bind(id, galleryId, key, file.name, file.type, order++).run();
+    }
+    return responseJson({ ok: true, count: files.length }, 201);
+  }
+
+  if (path === "/api/admin/intro-photos/reorder" && request.method === "PUT") {
+    const body = await request.json();
+    if (!Array.isArray(body.photoIds) || body.photoIds.length > 2000) return responseJson({ error: "Ordine non valido" }, 400);
+    await env.DB.batch(body.photoIds.map((id, index) => env.DB.prepare("UPDATE intro_photos SET sort_order=? WHERE id=? AND gallery_id=?")
+      .bind(index, id, String(body.galleryId || ""))));
+    return responseJson({ ok: true });
+  }
+
+  const introPhotoMatch = path.match(/^\/api\/admin\/intro-photos\/([^/]+)$/);
+  if (introPhotoMatch && request.method === "DELETE") {
+    const photo = await env.DB.prepare("SELECT storage_key FROM intro_photos WHERE id=?").bind(introPhotoMatch[1]).first();
+    if (!photo) return responseJson({ error: "Foto introduttiva non trovata" }, 404);
+    await env.BUCKET.delete(photo.storage_key);
+    await env.DB.prepare("DELETE FROM intro_photos WHERE id=?").bind(introPhotoMatch[1]).run();
+    return responseJson({ ok: true });
+  }
+
   if (path === "/api/admin/galleries" && request.method === "GET") {
     const result = await env.DB.prepare("SELECT * FROM galleries ORDER BY created_at DESC").all();
     return responseJson(result.results || []);
@@ -337,7 +382,7 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     try {
-      if (!path.startsWith("/media/") && !path.startsWith("/polaroid-media/") && !path.startsWith("/branding/")) {
+      if (!path.startsWith("/media/") && !path.startsWith("/intro-media/") && !path.startsWith("/polaroid-media/") && !path.startsWith("/branding/")) {
         await cleanupExpiredGalleries(env);
       }
       if (path.startsWith("/api/auth/")) return await handleAuthApi(request, env, path);
@@ -355,7 +400,7 @@ export default {
       if (adminMediaMatch) {
         await requireAdmin(request, env);
         const key = decodeURIComponent(adminMediaMatch[1]);
-        if (!key.startsWith("galleries/") && !key.startsWith("polaroids/") && !key.startsWith("videos/")) return new Response("Not found", { status: 404 });
+        if (!key.startsWith("galleries/") && !key.startsWith("polaroids/") && !key.startsWith("videos/") && !key.startsWith("intro-photos/")) return new Response("Not found", { status: 404 });
         const object = await env.BUCKET.get(key);
         if (!object) return new Response("Not found", { status: 404 });
         return new Response(object.body, { headers: { "content-type": object.httpMetadata?.contentType || "application/octet-stream", "cache-control": "private, max-age=300" } });
@@ -393,6 +438,16 @@ export default {
         const headers = { "content-type": object.httpMetadata?.contentType || "application/octet-stream", "cache-control": "private, max-age=3600" };
         if (url.searchParams.get("download") === "1") headers["content-disposition"] = `attachment; filename="${String(key.split("/").pop() || "fotografia.jpg").replace(/"/g, "")}"`;
         return new Response(object.body, { headers });
+      }
+
+      const introMediaMatch = path.match(/^\/intro-media\/([^/]+)$/);
+      if (introMediaMatch) {
+        const photo = await env.DB.prepare("SELECT p.*,g.published,g.password_hash,g.slug FROM intro_photos p JOIN galleries g ON g.id=p.gallery_id WHERE p.id=?")
+          .bind(introMediaMatch[1]).first();
+        if (!photo || !photo.published || !(await hasGalleryAccess(request, photo))) return new Response("Not found", { status: 404 });
+        const object = await env.BUCKET.get(photo.storage_key);
+        if (!object) return new Response("Not found", { status: 404 });
+        return new Response(object.body, { headers: { "content-type": object.httpMetadata?.contentType || photo.mime_type || "application/octet-stream", "cache-control": photo.password_hash ? "private, max-age=300" : "public, max-age=3600" } });
       }
 
       const introVideoMatch = path.match(/^\/g\/([a-z0-9-]+)\/intro-video$/);
