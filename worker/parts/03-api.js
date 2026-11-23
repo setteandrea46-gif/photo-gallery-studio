@@ -403,6 +403,20 @@ async function handleAdminApi(request, env, path) {
     return responseJson({ ok: true });
   }
 
+  if (path === "/api/admin/photos/bulk-delete" && request.method === "POST") {
+    const body = await request.json();
+    const galleryId = String(body.galleryId || "");
+    const photoIds = Array.isArray(body.photoIds) ? [...new Set(body.photoIds.map(String))] : [];
+    if (!galleryId || !photoIds.length || photoIds.length > 2000) return responseJson({ error: "Selezione non valida." }, 400);
+    await env.DB.batch(photoIds.map((id) => env.DB.prepare("UPDATE photos SET deleted_at=CURRENT_TIMESTAMP WHERE id=? AND gallery_id=? AND deleted_at IS NULL")
+      .bind(id, galleryId)));
+    const gallery = await env.DB.prepare("SELECT cover_photo_id FROM galleries WHERE id=?").bind(galleryId).first();
+    if (gallery?.cover_photo_id && photoIds.includes(gallery.cover_photo_id)) {
+      await env.DB.prepare("UPDATE galleries SET cover_photo_id=NULL WHERE id=?").bind(galleryId).run();
+    }
+    return responseJson({ ok: true, count: photoIds.length });
+  }
+
   const photoMatch = path.match(/^\/api\/admin\/photos\/([^/]+)$/);
   if (photoMatch && request.method === "PATCH") {
     const body = await request.json();
