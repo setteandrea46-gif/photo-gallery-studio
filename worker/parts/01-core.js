@@ -66,21 +66,24 @@ const demoGallery = {
 async function readGallery(env, slug, includeHidden = false) {
   const item = await env.DB.prepare("SELECT * FROM galleries WHERE slug = ?").bind(slug).first();
   if (!item || (!includeHidden && !item.published)) return null;
-  const photos = await env.DB.prepare("SELECT * FROM photos WHERE gallery_id = ? ORDER BY sort_order, created_at")
+  const photos = await env.DB.prepare("SELECT * FROM photos WHERE gallery_id = ? AND deleted_at IS NULL ORDER BY sort_order, created_at")
     .bind(item.id).all();
-  const polaroids = await env.DB.prepare("SELECT * FROM polaroid_photos WHERE gallery_id = ? ORDER BY sort_order, created_at")
+  const polaroids = await env.DB.prepare("SELECT * FROM polaroid_photos WHERE gallery_id = ? AND deleted_at IS NULL ORDER BY sort_order, created_at")
     .bind(item.id).all();
-  const introPhotos = await env.DB.prepare("SELECT * FROM intro_photos WHERE gallery_id = ? ORDER BY sort_order, created_at")
+  const introPhotos = await env.DB.prepare("SELECT * FROM intro_photos WHERE gallery_id = ? AND deleted_at IS NULL ORDER BY sort_order, created_at")
     .bind(item.id).all();
   return { ...item, photos: photos.results || [], polaroids: polaroids.results || [], introPhotos: introPhotos.results || [] };
 }
 
 async function deleteGalleryWithFiles(env, galleryId) {
-  const photos = await env.DB.prepare("SELECT storage_key FROM photos WHERE gallery_id=?").bind(galleryId).all();
+  const photos = await env.DB.prepare("SELECT storage_key,thumbnail_key FROM photos WHERE gallery_id=?").bind(galleryId).all();
   const polaroids = await env.DB.prepare("SELECT storage_key FROM polaroid_photos WHERE gallery_id=?").bind(galleryId).all();
   const introPhotos = await env.DB.prepare("SELECT storage_key FROM intro_photos WHERE gallery_id=?").bind(galleryId).all();
   const gallery = await env.DB.prepare("SELECT intro_video_key FROM galleries WHERE id=?").bind(galleryId).first();
-  for (const photo of [...(photos.results || []), ...(polaroids.results || []), ...(introPhotos.results || [])]) await env.BUCKET.delete(photo.storage_key);
+  for (const photo of [...(photos.results || []), ...(polaroids.results || []), ...(introPhotos.results || [])]) {
+    await env.BUCKET.delete(photo.storage_key);
+    if (photo.thumbnail_key) await env.BUCKET.delete(photo.thumbnail_key);
+  }
   if (gallery?.intro_video_key) await env.BUCKET.delete(gallery.intro_video_key);
   await env.DB.prepare("DELETE FROM photos WHERE gallery_id=?").bind(galleryId).run();
   await env.DB.prepare("DELETE FROM polaroid_photos WHERE gallery_id=?").bind(galleryId).run();
@@ -89,6 +92,25 @@ async function deleteGalleryWithFiles(env, galleryId) {
 }
 
 let lastExpiryCleanup = 0;
+async function cleanupExpiredTrash(env) {
+  const photoTrash = await env.DB.prepare("SELECT id,storage_key,thumbnail_key FROM photos WHERE deleted_at IS NOT NULL AND deleted_at < datetime('now','-7 days')").all();
+  for (const photo of photoTrash.results || []) {
+    await env.BUCKET.delete(photo.storage_key);
+    if (photo.thumbnail_key) await env.BUCKET.delete(photo.thumbnail_key);
+    await env.DB.prepare("DELETE FROM photos WHERE id=?").bind(photo.id).run();
+  }
+  const polaroidTrash = await env.DB.prepare("SELECT id,storage_key FROM polaroid_photos WHERE deleted_at IS NOT NULL AND deleted_at < datetime('now','-7 days')").all();
+  for (const photo of polaroidTrash.results || []) {
+    await env.BUCKET.delete(photo.storage_key);
+    await env.DB.prepare("DELETE FROM polaroid_photos WHERE id=?").bind(photo.id).run();
+  }
+  const introTrash = await env.DB.prepare("SELECT id,storage_key FROM intro_photos WHERE deleted_at IS NOT NULL AND deleted_at < datetime('now','-7 days')").all();
+  for (const photo of introTrash.results || []) {
+    await env.BUCKET.delete(photo.storage_key);
+    await env.DB.prepare("DELETE FROM intro_photos WHERE id=?").bind(photo.id).run();
+  }
+}
+
 async function cleanupExpiredGalleries(env) {
   if (Date.now() - lastExpiryCleanup < 60_000) return;
   lastExpiryCleanup = Date.now();
@@ -96,6 +118,7 @@ async function cleanupExpiredGalleries(env) {
     timeZone: "Europe/Rome", year: "numeric", month: "2-digit", day: "2-digit",
   }).formatToParts(new Date()).map((part) => [part.type, part.value]));
   const today = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+  await cleanupExpiredTrash(env);
   const expired = await env.DB.prepare("SELECT id FROM galleries WHERE event_expires_at IS NOT NULL AND event_expires_at < ?")
     .bind(today).all();
   for (const gallery of expired.results || []) await deleteGalleryWithFiles(env, gallery.id);
@@ -209,7 +232,7 @@ function globalStyles() {
 @media(max-width:900px){.card{grid-column:span 6}.card.wide{grid-column:span 12}.admin-grid{grid-template-columns:1fr}.lightbox.open{grid-template-columns:0 1fr 0}.mast{flex-wrap:wrap}}
 @media(max-width:520px){.shell{padding:10px 8px 60px}.grid{gap:11px 7px}.card{padding:6px 6px 23px}.outline,.gold{padding:10px 13px;font-size:8px}.intro h1{font-size:64px}.admin h1{font-size:44px}.admin-head{align-items:start;gap:15px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-.picture{background-image:var(--photo,linear-gradient(145deg,#d9d1c7,#8d8276 52%,#28231f));background-size:var(--photo-size,cover)}
+.picture{width:100%;object-fit:cover;background-image:var(--photo,linear-gradient(145deg,#d9d1c7,#8d8276 52%,#28231f));background-size:var(--photo-size,cover)}
 .card:nth-child(3n+2) .picture{background-image:var(--photo,linear-gradient(35deg,#171410,#9b8b78 55%,#e8e0d7))}.card:nth-child(3n) .picture{background-image:var(--photo,radial-gradient(circle at 65% 35%,#d1b47b,#51463b 30%,#111 70%))}.intro-bg{background-image:linear-gradient(#0006,#0009),var(--intro-photo,radial-gradient(circle at 65% 30%,#7f6c53,#221b15 36%,#070605 75%));background-size:cover;background-position:center}.lightbox-picture{background-image:linear-gradient(145deg,#d9d1c7,#8d8276 52%,#28231f)}
 .intro-video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;filter:brightness(.42);z-index:0}.intro-copy,.intro .skip,.intro .polaroid-entry{z-index:2}
 .intro-slide{position:absolute;inset:0;background:center/cover no-repeat;opacity:0;transform:scale(1.03);filter:brightness(.42);transition:opacity .7s ease,transform 2.4s ease;z-index:0}.intro-slide.active{opacity:1;transform:scale(1)}

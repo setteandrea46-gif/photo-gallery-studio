@@ -106,7 +106,7 @@ async function handleAdminApi(request, env, path) {
 
   const polaroidsMatch = path.match(/^\/api\/admin\/galleries\/([^/]+)\/polaroids$/);
   if (polaroidsMatch && request.method === "GET") {
-    const result = await env.DB.prepare("SELECT * FROM polaroid_photos WHERE gallery_id=? ORDER BY sort_order,created_at")
+    const result = await env.DB.prepare("SELECT * FROM polaroid_photos WHERE gallery_id=? AND deleted_at IS NULL ORDER BY sort_order,created_at")
       .bind(polaroidsMatch[1]).all();
     return responseJson(result.results || []);
   }
@@ -142,16 +142,15 @@ async function handleAdminApi(request, env, path) {
 
   const polaroidPhotoMatch = path.match(/^\/api\/admin\/polaroids\/([^/]+)$/);
   if (polaroidPhotoMatch && request.method === "DELETE") {
-    const photo = await env.DB.prepare("SELECT storage_key FROM polaroid_photos WHERE id=?").bind(polaroidPhotoMatch[1]).first();
+    const photo = await env.DB.prepare("SELECT storage_key FROM polaroid_photos WHERE id=? AND deleted_at IS NULL").bind(polaroidPhotoMatch[1]).first();
     if (!photo) return responseJson({ error: "Polaroid non trovata" }, 404);
-    await env.BUCKET.delete(photo.storage_key);
-    await env.DB.prepare("DELETE FROM polaroid_photos WHERE id=?").bind(polaroidPhotoMatch[1]).run();
+    await env.DB.prepare("UPDATE polaroid_photos SET deleted_at=CURRENT_TIMESTAMP WHERE id=?").bind(polaroidPhotoMatch[1]).run();
     return responseJson({ ok: true });
   }
 
   const introPhotosMatch = path.match(/^\/api\/admin\/galleries\/([^/]+)\/intro-photos$/);
   if (introPhotosMatch && request.method === "GET") {
-    const result = await env.DB.prepare("SELECT * FROM intro_photos WHERE gallery_id=? ORDER BY sort_order,created_at")
+    const result = await env.DB.prepare("SELECT * FROM intro_photos WHERE gallery_id=? AND deleted_at IS NULL ORDER BY sort_order,created_at")
       .bind(introPhotosMatch[1]).all();
     return responseJson(result.results || []);
   }
@@ -187,11 +186,41 @@ async function handleAdminApi(request, env, path) {
 
   const introPhotoMatch = path.match(/^\/api\/admin\/intro-photos\/([^/]+)$/);
   if (introPhotoMatch && request.method === "DELETE") {
-    const photo = await env.DB.prepare("SELECT storage_key FROM intro_photos WHERE id=?").bind(introPhotoMatch[1]).first();
+    const photo = await env.DB.prepare("SELECT storage_key FROM intro_photos WHERE id=? AND deleted_at IS NULL").bind(introPhotoMatch[1]).first();
     if (!photo) return responseJson({ error: "Foto introduttiva non trovata" }, 404);
-    await env.BUCKET.delete(photo.storage_key);
-    await env.DB.prepare("DELETE FROM intro_photos WHERE id=?").bind(introPhotoMatch[1]).run();
+    await env.DB.prepare("UPDATE intro_photos SET deleted_at=CURRENT_TIMESTAMP WHERE id=?").bind(introPhotoMatch[1]).run();
     return responseJson({ ok: true });
+  }
+
+  const trashMatch = path.match(/^\/api\/admin\/galleries\/([^/]+)\/trash$/);
+  if (trashMatch && request.method === "GET") {
+    const galleryId = trashMatch[1];
+    const [photos, polaroids, introPhotos] = await Promise.all([
+      env.DB.prepare("SELECT id,storage_key,thumbnail_key,filename,deleted_at,'photo' kind FROM photos WHERE gallery_id=? AND deleted_at IS NOT NULL").bind(galleryId).all(),
+      env.DB.prepare("SELECT id,storage_key,NULL thumbnail_key,filename,deleted_at,'polaroid' kind FROM polaroid_photos WHERE gallery_id=? AND deleted_at IS NOT NULL").bind(galleryId).all(),
+      env.DB.prepare("SELECT id,storage_key,NULL thumbnail_key,filename,deleted_at,'intro' kind FROM intro_photos WHERE gallery_id=? AND deleted_at IS NOT NULL").bind(galleryId).all(),
+    ]);
+    const items = [...(photos.results || []), ...(polaroids.results || []), ...(introPhotos.results || [])]
+      .sort((a, b) => String(b.deleted_at).localeCompare(String(a.deleted_at)));
+    return responseJson(items);
+  }
+
+  const trashItemMatch = path.match(/^\/api\/admin\/trash\/(photo|polaroid|intro)\/([^/]+)(?:\/(restore))?$/);
+  if (trashItemMatch) {
+    const tables = { photo: "photos", polaroid: "polaroid_photos", intro: "intro_photos" };
+    const table = tables[trashItemMatch[1]], id = trashItemMatch[2];
+    if (request.method === "POST" && trashItemMatch[3] === "restore") {
+      await env.DB.prepare(`UPDATE ${table} SET deleted_at=NULL WHERE id=?`).bind(id).run();
+      return responseJson({ ok: true });
+    }
+    if (request.method === "DELETE" && !trashItemMatch[3]) {
+      const item = await env.DB.prepare(`SELECT storage_key${table === "photos" ? ",thumbnail_key" : ""} FROM ${table} WHERE id=? AND deleted_at IS NOT NULL`).bind(id).first();
+      if (!item) return responseJson({ error: "Elemento non trovato nel cestino." }, 404);
+      await env.BUCKET.delete(item.storage_key);
+      if (item.thumbnail_key) await env.BUCKET.delete(item.thumbnail_key);
+      await env.DB.prepare(`DELETE FROM ${table} WHERE id=?`).bind(id).run();
+      return responseJson({ ok: true });
+    }
   }
 
   if (path === "/api/admin/galleries" && request.method === "GET") {
@@ -272,7 +301,7 @@ async function handleAdminApi(request, env, path) {
 
   const photosMatch = path.match(/^\/api\/admin\/galleries\/([^/]+)\/photos$/);
   if (photosMatch && request.method === "GET") {
-    const result = await env.DB.prepare("SELECT * FROM photos WHERE gallery_id=? ORDER BY sort_order").bind(photosMatch[1]).all();
+    const result = await env.DB.prepare("SELECT * FROM photos WHERE gallery_id=? AND deleted_at IS NULL ORDER BY sort_order").bind(photosMatch[1]).all();
     return responseJson(result.results || []);
   }
 
@@ -289,18 +318,26 @@ async function handleAdminApi(request, env, path) {
     const form = await request.formData();
     const galleryId = String(form.get("galleryId") || "");
     const files = form.getAll("files");
+    const thumbnails = form.getAll("thumbnails");
     if (!galleryId || files.length < 1 || files.length > 25) return responseJson({ error: "Caricamento non valido." }, 400);
     const maximum = await env.DB.prepare("SELECT COALESCE(MAX(sort_order),-1) maximum FROM photos WHERE gallery_id=?").bind(galleryId).first();
     let order = Number(maximum?.maximum || -1) + 1;
-    for (const file of files) {
+    for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+      const file = files[fileIndex];
       if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
         return responseJson({ error: "Sono accettate immagini JPG, PNG o WebP." }, 400);
       }
       const id = crypto.randomUUID();
       const key = `galleries/${galleryId}/${id}-${makeSlug(file.name) || "photo"}`;
       await env.BUCKET.put(key, file.stream(), { httpMetadata: { contentType: file.type } });
-      await env.DB.prepare("INSERT INTO photos (id,gallery_id,storage_key,filename,mime_type,sort_order) VALUES (?,?,?,?,?,?)")
-        .bind(id, galleryId, key, file.name, file.type, order++).run();
+      const thumbnail = thumbnails[fileIndex];
+      let thumbnailKey = null;
+      if (thumbnail instanceof File && thumbnail.size && ["image/jpeg", "image/png", "image/webp"].includes(thumbnail.type)) {
+        thumbnailKey = `thumbnails/${galleryId}/${id}.jpg`;
+        await env.BUCKET.put(thumbnailKey, thumbnail.stream(), { httpMetadata: { contentType: thumbnail.type } });
+      }
+      await env.DB.prepare("INSERT INTO photos (id,gallery_id,storage_key,thumbnail_key,filename,mime_type,sort_order) VALUES (?,?,?,?,?,?,?)")
+        .bind(id, galleryId, key, thumbnailKey, file.name, file.type, order++).run();
     }
     return responseJson({ ok: true, count: files.length }, 201);
   }
@@ -325,10 +362,9 @@ async function handleAdminApi(request, env, path) {
   }
 
   if (photoMatch && request.method === "DELETE") {
-    const photo = await env.DB.prepare("SELECT id,gallery_id,storage_key FROM photos WHERE id=?").bind(photoMatch[1]).first();
+    const photo = await env.DB.prepare("SELECT id,gallery_id,storage_key FROM photos WHERE id=? AND deleted_at IS NULL").bind(photoMatch[1]).first();
     if (!photo) return responseJson({ error: "Fotografia non trovata" }, 404);
-    await env.BUCKET.delete(photo.storage_key);
-    await env.DB.prepare("DELETE FROM photos WHERE id=?").bind(photo.id).run();
+    await env.DB.prepare("UPDATE photos SET deleted_at=CURRENT_TIMESTAMP WHERE id=?").bind(photo.id).run();
     await env.DB.prepare("UPDATE galleries SET cover_photo_id=NULL WHERE id=? AND cover_photo_id=?").bind(photo.gallery_id, photo.id).run();
     return responseJson({ ok: true });
   }
@@ -382,7 +418,7 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     try {
-      if (!path.startsWith("/media/") && !path.startsWith("/intro-media/") && !path.startsWith("/polaroid-media/") && !path.startsWith("/branding/")) {
+      if (!path.startsWith("/media/") && !path.startsWith("/thumbnail/") && !path.startsWith("/intro-media/") && !path.startsWith("/polaroid-media/") && !path.startsWith("/branding/")) {
         await cleanupExpiredGalleries(env);
       }
       if (path.startsWith("/api/auth/")) return await handleAuthApi(request, env, path);
@@ -400,7 +436,7 @@ export default {
       if (adminMediaMatch) {
         await requireAdmin(request, env);
         const key = decodeURIComponent(adminMediaMatch[1]);
-        if (!key.startsWith("galleries/") && !key.startsWith("polaroids/") && !key.startsWith("videos/") && !key.startsWith("intro-photos/")) return new Response("Not found", { status: 404 });
+        if (!key.startsWith("galleries/") && !key.startsWith("thumbnails/") && !key.startsWith("polaroids/") && !key.startsWith("videos/") && !key.startsWith("intro-photos/")) return new Response("Not found", { status: 404 });
         const object = await env.BUCKET.get(key);
         if (!object) return new Response("Not found", { status: 404 });
         return new Response(object.body, { headers: { "content-type": object.httpMetadata?.contentType || "application/octet-stream", "cache-control": "private, max-age=300" } });
@@ -438,7 +474,7 @@ export default {
       const mediaMatch = path.match(/^\/media\/(.+)$/);
       if (mediaMatch) {
         const key = decodeURIComponent(mediaMatch[1]);
-        const item = await env.DB.prepare("SELECT g.* FROM photos p JOIN galleries g ON g.id=p.gallery_id WHERE p.storage_key=?").bind(key).first();
+        const item = await env.DB.prepare("SELECT g.* FROM photos p JOIN galleries g ON g.id=p.gallery_id WHERE p.storage_key=? AND p.deleted_at IS NULL").bind(key).first();
         if (!item || !item.published || !(await hasGalleryAccess(request, item))) return new Response("Not found", { status: 404 });
         const object = await env.BUCKET.get(key);
         if (!object) return new Response("Not found", { status: 404 });
@@ -447,9 +483,19 @@ export default {
         return new Response(object.body, { headers });
       }
 
+      const thumbnailMatch = path.match(/^\/thumbnail\/([^/]+)$/);
+      if (thumbnailMatch) {
+        const photo = await env.DB.prepare("SELECT p.thumbnail_key,p.storage_key,p.mime_type,g.* FROM photos p JOIN galleries g ON g.id=p.gallery_id WHERE p.id=? AND p.deleted_at IS NULL")
+          .bind(thumbnailMatch[1]).first();
+        if (!photo || !photo.published || !(await hasGalleryAccess(request, photo))) return new Response("Not found", { status: 404 });
+        const object = await env.BUCKET.get(photo.thumbnail_key || photo.storage_key);
+        if (!object) return new Response("Not found", { status: 404 });
+        return new Response(object.body, { headers: { "content-type": object.httpMetadata?.contentType || photo.mime_type || "image/jpeg", "cache-control": photo.password_hash ? "private, max-age=300" : "public, max-age=86400" } });
+      }
+
       const introMediaMatch = path.match(/^\/intro-media\/([^/]+)$/);
       if (introMediaMatch) {
-        const photo = await env.DB.prepare("SELECT p.*,g.published,g.password_hash,g.slug FROM intro_photos p JOIN galleries g ON g.id=p.gallery_id WHERE p.id=?")
+        const photo = await env.DB.prepare("SELECT p.*,g.published,g.password_hash,g.slug FROM intro_photos p JOIN galleries g ON g.id=p.gallery_id WHERE p.id=? AND p.deleted_at IS NULL")
           .bind(introMediaMatch[1]).first();
         if (!photo || !photo.published || !(await hasGalleryAccess(request, photo))) return new Response("Not found", { status: 404 });
         const object = await env.BUCKET.get(photo.storage_key);
@@ -483,7 +529,7 @@ export default {
 
       const polaroidMediaMatch = path.match(/^\/polaroid-media\/([^/]+)$/);
       if (polaroidMediaMatch) {
-        const photo = await env.DB.prepare("SELECT p.*,g.published,g.polaroid_expires_at FROM polaroid_photos p JOIN galleries g ON g.id=p.gallery_id WHERE p.id=?")
+        const photo = await env.DB.prepare("SELECT p.*,g.published,g.polaroid_expires_at FROM polaroid_photos p JOIN galleries g ON g.id=p.gallery_id WHERE p.id=? AND p.deleted_at IS NULL")
           .bind(polaroidMediaMatch[1]).first();
         if (!photo || !photo.published || (photo.polaroid_expires_at && photo.polaroid_expires_at < new Date().toISOString().slice(0, 10))) {
           return new Response("Not found", { status: 404 });
