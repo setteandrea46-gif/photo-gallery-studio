@@ -61,7 +61,23 @@ const demoGallery = {
   photos: Array.from({ length: 36 }, (_, index) => ({ id: `demo-${index + 1}`, sort_order: index })),
   polaroids: [],
   introPhotos: [],
+  categories: [],
 };
+
+const defaultGalleryCategories = (title = "Festeggiata") => [
+  ["famiglia", "Foto famiglia"], ["festeggiata", title || "Festeggiata"], ["particolari", "Particolari"],
+  ["torta", "Torta"], ["balli", "Balli"], ["amici-parenti", "Amici e parenti"], ["ritratti", "Ritratti"],
+];
+
+async function ensureGalleryCategories(env, galleryId, title) {
+  let result = await env.DB.prepare("SELECT category_key,title,sort_order FROM gallery_categories WHERE gallery_id=? ORDER BY sort_order,created_at").bind(galleryId).all();
+  if (!(result.results || []).length) {
+    await env.DB.batch(defaultGalleryCategories(title).map(([key, label], index) => env.DB.prepare("INSERT OR IGNORE INTO gallery_categories (id,gallery_id,category_key,title,sort_order) VALUES (?,?,?,?,?)")
+      .bind(crypto.randomUUID(), galleryId, key, label, index)));
+    result = await env.DB.prepare("SELECT category_key,title,sort_order FROM gallery_categories WHERE gallery_id=? ORDER BY sort_order,created_at").bind(galleryId).all();
+  }
+  return result.results || [];
+}
 
 async function readGallery(env, slug, includeHidden = false) {
   const item = await env.DB.prepare("SELECT * FROM galleries WHERE slug = ?").bind(slug).first();
@@ -72,7 +88,9 @@ async function readGallery(env, slug, includeHidden = false) {
     .bind(item.id).all();
   const introPhotos = await env.DB.prepare("SELECT * FROM intro_photos WHERE gallery_id = ? AND deleted_at IS NULL ORDER BY sort_order, created_at")
     .bind(item.id).all();
-  return { ...item, photos: photos.results || [], polaroids: polaroids.results || [], introPhotos: introPhotos.results || [] };
+  const categories = await env.DB.prepare("SELECT category_key,title,sort_order FROM gallery_categories WHERE gallery_id=? ORDER BY sort_order,created_at")
+    .bind(item.id).all();
+  return { ...item, photos: photos.results || [], polaroids: polaroids.results || [], introPhotos: introPhotos.results || [], categories: categories.results || [] };
 }
 
 async function deleteGalleryWithFiles(env, galleryId) {
@@ -243,5 +261,6 @@ function globalStyles() {
 .event-actions{display:flex;flex-wrap:wrap;gap:7px;justify-content:flex-end}.event-actions a{text-decoration:none}.manager{border:1px solid var(--gold);padding:20px;margin:25px 0;background:#0f0c09}.manager[hidden]{display:none}.manager-head{display:flex;justify-content:space-between;align-items:center;gap:15px}.manager-head h2{margin:0;font:300 34px 'Cormorant Garamond'}.photo-manager{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-top:15px}.photo-row{display:grid;grid-template-columns:60px 1fr;gap:10px;border:1px solid #3a332d;padding:7px}.photo-thumb{width:60px;height:60px;object-fit:cover;background:#231e19}.photo-meta{min-width:0}.photo-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}.photo-controls{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}.photo-controls button{padding:5px 8px;font-size:8px}.cover-tag{color:var(--gold);font-size:8px;letter-spacing:.15em}@media(max-width:700px){.photo-manager{grid-template-columns:1fr}.manager-head{align-items:flex-start}.event-actions{justify-content:flex-start}.gallery-row{grid-template-columns:1fr}}
 .video-preview{width:100%;max-height:300px;background:#050403;border:1px solid #3a332d;margin:12px 0;display:none}.video-preview[src]{display:block}
 .gallery-row[data-open-event]{cursor:pointer}.gallery-row[data-open-event]:focus{outline:1px solid var(--gold);outline-offset:4px}.category-select{width:100%;margin-top:6px;background:#15110e;border:1px solid #51483f;color:#fff;padding:6px;font-size:9px}
+.category-create{display:grid;grid-template-columns:1fr auto;gap:8px}.category-row{display:grid;grid-template-columns:minmax(180px,1fr) auto;gap:10px;align-items:center;border:1px solid #3a332d;padding:8px}.category-row input{width:100%;background:#15110e;border:1px solid #51483f;color:#fff;padding:9px}@media(max-width:700px){.category-create,.category-row{grid-template-columns:1fr}.category-row .photo-controls{margin-top:0}}
 </style>`;
 }

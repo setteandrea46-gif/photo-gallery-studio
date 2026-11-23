@@ -104,6 +104,51 @@ async function handleAdminApi(request, env, path) {
     return responseJson({ ok: true });
   }
 
+  const categoriesMatch = path.match(/^\/api\/admin\/galleries\/([^/]+)\/categories$/);
+  if (categoriesMatch && request.method === "GET") {
+    const gallery = await env.DB.prepare("SELECT id,title FROM galleries WHERE id=?").bind(categoriesMatch[1]).first();
+    if (!gallery) return responseJson({ error: "Evento non trovato." }, 404);
+    return responseJson(await ensureGalleryCategories(env, gallery.id, gallery.title));
+  }
+
+  if (path === "/api/admin/categories" && request.method === "POST") {
+    const body = await request.json();
+    const galleryId = String(body.galleryId || ""), title = String(body.title || "").trim().slice(0, 80);
+    if (!galleryId || !title) return responseJson({ error: "Scrivi il nome della nuova sezione." }, 400);
+    let key = makeSlug(title) || `sezione-${crypto.randomUUID().slice(0, 6)}`;
+    const conflict = await env.DB.prepare("SELECT id FROM gallery_categories WHERE gallery_id=? AND category_key=?").bind(galleryId, key).first();
+    if (conflict) key = `${key}-${crypto.randomUUID().slice(0, 4)}`;
+    const maximum = await env.DB.prepare("SELECT COALESCE(MAX(sort_order),-1) maximum FROM gallery_categories WHERE gallery_id=?").bind(galleryId).first();
+    await env.DB.prepare("INSERT INTO gallery_categories (id,gallery_id,category_key,title,sort_order) VALUES (?,?,?,?,?)")
+      .bind(crypto.randomUUID(), galleryId, key, title, Number(maximum?.maximum ?? -1) + 1).run();
+    return responseJson({ ok: true, category_key: key, title }, 201);
+  }
+
+  if (path === "/api/admin/categories/reorder" && request.method === "PUT") {
+    const body = await request.json();
+    if (!Array.isArray(body.categoryKeys) || body.categoryKeys.length > 100) return responseJson({ error: "Ordine non valido." }, 400);
+    await env.DB.batch(body.categoryKeys.map((key, index) => env.DB.prepare("UPDATE gallery_categories SET sort_order=? WHERE gallery_id=? AND category_key=?")
+      .bind(index, String(body.galleryId || ""), String(key))));
+    return responseJson({ ok: true });
+  }
+
+  const categoryMatch = path.match(/^\/api\/admin\/categories\/([^/]+)\/([^/]+)$/);
+  if (categoryMatch && request.method === "PATCH") {
+    const title = String((await request.json()).title || "").trim().slice(0, 80);
+    if (!title) return responseJson({ error: "Il nome della sezione non può essere vuoto." }, 400);
+    await env.DB.prepare("UPDATE gallery_categories SET title=? WHERE gallery_id=? AND category_key=?")
+      .bind(title, categoryMatch[1], decodeURIComponent(categoryMatch[2])).run();
+    return responseJson({ ok: true });
+  }
+
+  if (categoryMatch && request.method === "DELETE") {
+    const key = decodeURIComponent(categoryMatch[2]);
+    const used = await env.DB.prepare("SELECT COUNT(*) total FROM photos WHERE gallery_id=? AND category=? AND deleted_at IS NULL").bind(categoryMatch[1], key).first();
+    if (Number(used?.total || 0) > 0) return responseJson({ error: "Sposta prima le fotografie presenti in questa sezione." }, 409);
+    await env.DB.prepare("DELETE FROM gallery_categories WHERE gallery_id=? AND category_key=?").bind(categoryMatch[1], key).run();
+    return responseJson({ ok: true });
+  }
+
   const polaroidsMatch = path.match(/^\/api\/admin\/galleries\/([^/]+)\/polaroids$/);
   if (polaroidsMatch && request.method === "GET") {
     const result = await env.DB.prepare("SELECT * FROM polaroid_photos WHERE gallery_id=? AND deleted_at IS NULL ORDER BY sort_order,created_at")
@@ -265,12 +310,14 @@ async function handleAdminApi(request, env, path) {
       await env.DB.prepare("UPDATE galleries SET title=?,description=?,event_date=?,event_expires_at=?,published=?,download_enabled=?,password_hash=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
         .bind(title, String(body.description || ""), body.eventDate || null, eventExpiresAt,
           1, body.downloadEnabled ? 1 : 0, passwordHash, existing.id).run();
+      await ensureGalleryCategories(env, existing.id, title);
       return responseJson({ id: existing.id, slug: gallerySlug, reused: true });
     }
     const id = crypto.randomUUID();
     await env.DB.prepare("INSERT INTO galleries (id,slug,title,description,event_date,event_expires_at,published,download_enabled,password_hash,created_by) VALUES (?,?,?,?,?,?,?,?,?,?)")
       .bind(id, gallerySlug, title, String(body.description || ""), body.eventDate || null, eventExpiresAt,
         1, body.downloadEnabled ? 1 : 0, passwordHash, user.id).run();
+    await ensureGalleryCategories(env, id, title);
     return responseJson({ id, slug: gallerySlug }, 201);
   }
 
@@ -319,7 +366,13 @@ async function handleAdminApi(request, env, path) {
     const galleryId = String(form.get("galleryId") || "");
     const files = form.getAll("files");
     const thumbnails = form.getAll("thumbnails");
+    const category = String(form.get("category") || "famiglia");
     if (!galleryId || files.length < 1 || files.length > 25) return responseJson({ error: "Caricamento non valido." }, 400);
+    const gallery = await env.DB.prepare("SELECT id,title FROM galleries WHERE id=?").bind(galleryId).first();
+    if (!gallery) return responseJson({ error: "Evento non trovato." }, 404);
+    await ensureGalleryCategories(env, gallery.id, gallery.title);
+    const validCategory = await env.DB.prepare("SELECT category_key FROM gallery_categories WHERE gallery_id=? AND category_key=?").bind(galleryId, category).first();
+    if (!validCategory) return responseJson({ error: "Sezione fotografica non valida." }, 400);
     const maximum = await env.DB.prepare("SELECT COALESCE(MAX(sort_order),-1) maximum FROM photos WHERE gallery_id=?").bind(galleryId).first();
     let order = Number(maximum?.maximum || -1) + 1;
     for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
@@ -336,8 +389,8 @@ async function handleAdminApi(request, env, path) {
         thumbnailKey = `thumbnails/${galleryId}/${id}.jpg`;
         await env.BUCKET.put(thumbnailKey, thumbnail.stream(), { httpMetadata: { contentType: thumbnail.type } });
       }
-      await env.DB.prepare("INSERT INTO photos (id,gallery_id,storage_key,thumbnail_key,filename,mime_type,sort_order) VALUES (?,?,?,?,?,?,?)")
-        .bind(id, galleryId, key, thumbnailKey, file.name, file.type, order++).run();
+      await env.DB.prepare("INSERT INTO photos (id,gallery_id,storage_key,thumbnail_key,filename,mime_type,sort_order,category) VALUES (?,?,?,?,?,?,?,?)")
+        .bind(id, galleryId, key, thumbnailKey, file.name, file.type, order++, category).run();
     }
     return responseJson({ ok: true, count: files.length }, 201);
   }
@@ -353,10 +406,11 @@ async function handleAdminApi(request, env, path) {
   const photoMatch = path.match(/^\/api\/admin\/photos\/([^/]+)$/);
   if (photoMatch && request.method === "PATCH") {
     const body = await request.json();
-    const categories = ["famiglia", "ritratti", "balli", "torta", "amici-parenti"];
-    if (!categories.includes(body.category)) return responseJson({ error: "Sezione non valida." }, 400);
-    const photo = await env.DB.prepare("SELECT id FROM photos WHERE id=?").bind(photoMatch[1]).first();
+    const photo = await env.DB.prepare("SELECT id,gallery_id FROM photos WHERE id=? AND deleted_at IS NULL").bind(photoMatch[1]).first();
     if (!photo) return responseJson({ error: "Fotografia non trovata" }, 404);
+    const category = await env.DB.prepare("SELECT category_key FROM gallery_categories WHERE gallery_id=? AND category_key=?")
+      .bind(photo.gallery_id, String(body.category || "")).first();
+    if (!category) return responseJson({ error: "Sezione non valida." }, 400);
     await env.DB.prepare("UPDATE photos SET category=? WHERE id=?").bind(body.category, photo.id).run();
     return responseJson({ ok: true });
   }
