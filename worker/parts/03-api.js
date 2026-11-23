@@ -72,6 +72,18 @@ async function hasGalleryAccess(request, gallery) {
   return signature === await digest(`${gallery.password_hash}:${gallery.slug}:${expires}`);
 }
 
+async function listStoredObjects(bucket) {
+  const objects = [];
+  let cursor;
+  do {
+    const page = await bucket.list({ limit: 1000, ...(cursor ? { cursor } : {}) });
+    objects.push(...(page.objects || []));
+    if (!page.truncated || !page.cursor) break;
+    cursor = page.cursor;
+  } while (cursor);
+  return objects;
+}
+
 function accessPage(gallery, error = "") {
   return `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Accesso · ${escapeHtml(gallery.title)}</title>${globalStyles()}</head><body><main class="admin" style="max-width:520px;padding-top:12vh"><section class="panel"><span class="status">GALLERIA PROTETTA</span><h1>${escapeHtml(gallery.title)}</h1><p>Inserisci la password ricevuta dallo studio.</p><form method="post" action="/g/${escapeHtml(gallery.slug)}/access"><div class="field"><label>PASSWORD</label><input name="password" type="password" required autofocus></div><button class="gold">ENTRA</button></form><p class="danger">${escapeHtml(error)}</p></section></main></body></html>`;
 }
@@ -80,6 +92,110 @@ async function handleAdminApi(request, env, path) {
   const user = await requireAdmin(request, env);
   await env.DB.prepare("INSERT OR REPLACE INTO users (id,email,role,created_at) VALUES (?,?,?,COALESCE((SELECT created_at FROM users WHERE id=?),CURRENT_TIMESTAMP))")
     .bind(user.id, user.email, "admin", user.id).run();
+
+  if (path === "/api/admin/storage" && request.method === "GET") {
+    const [objects, galleryResult, photoResult, polaroidResult, introResult, settings] = await Promise.all([
+      listStoredObjects(env.BUCKET),
+      env.DB.prepare("SELECT id,title,slug,intro_video_key FROM galleries ORDER BY created_at DESC").all(),
+      env.DB.prepare("SELECT id,gallery_id,storage_key,thumbnail_key,filename,deleted_at FROM photos ORDER BY created_at DESC").all(),
+      env.DB.prepare("SELECT id,gallery_id,storage_key,filename,deleted_at FROM polaroid_photos ORDER BY created_at DESC").all(),
+      env.DB.prepare("SELECT id,gallery_id,storage_key,filename,deleted_at FROM intro_photos ORDER BY created_at DESC").all(),
+      env.DB.prepare("SELECT logo_url,intro_photo_key FROM site_settings WHERE id='default'").first(),
+    ]);
+    const objectByKey = new Map(objects.map((object) => [object.key, object]));
+    const galleries = (galleryResult.results || []).map((gallery) => ({
+      id: gallery.id,
+      title: gallery.title,
+      slug: gallery.slug,
+      usedBytes: 0,
+      photoCount: 0,
+      polaroidCount: 0,
+      introCount: 0,
+      videoCount: gallery.intro_video_key ? 1 : 0,
+      trashCount: 0,
+    }));
+    const galleryById = new Map(galleries.map((gallery) => [gallery.id, gallery]));
+    const files = [];
+    const countedKeys = new Set();
+    const sizeOf = (key) => Number(objectByKey.get(key)?.size || 0);
+    const countForGallery = (galleryId, key) => {
+      if (!key || countedKeys.has(key)) return;
+      countedKeys.add(key);
+      const gallery = galleryById.get(galleryId);
+      if (gallery) gallery.usedBytes += sizeOf(key);
+    };
+    const addFile = (kind, row) => {
+      const gallery = galleryById.get(row.gallery_id);
+      if (!gallery || !row.storage_key) return;
+      countForGallery(row.gallery_id, row.storage_key);
+      if (row.thumbnail_key) countForGallery(row.gallery_id, row.thumbnail_key);
+      files.push({
+        id: row.id,
+        galleryId: row.gallery_id,
+        galleryTitle: gallery.title,
+        kind,
+        filename: row.filename,
+        storageKey: row.storage_key,
+        sizeBytes: sizeOf(row.storage_key),
+        thumbnailBytes: sizeOf(row.thumbnail_key),
+        deletedAt: row.deleted_at || null,
+        missing: !objectByKey.has(row.storage_key),
+      });
+      if (row.deleted_at) gallery.trashCount += 1;
+    };
+    for (const photo of photoResult.results || []) {
+      addFile("photo", photo);
+      const gallery = galleryById.get(photo.gallery_id);
+      if (gallery && !photo.deleted_at) gallery.photoCount += 1;
+    }
+    for (const photo of polaroidResult.results || []) {
+      addFile("polaroid", photo);
+      const gallery = galleryById.get(photo.gallery_id);
+      if (gallery && !photo.deleted_at) gallery.polaroidCount += 1;
+    }
+    for (const photo of introResult.results || []) {
+      addFile("intro", photo);
+      const gallery = galleryById.get(photo.gallery_id);
+      if (gallery && !photo.deleted_at) gallery.introCount += 1;
+    }
+    for (const galleryRow of galleryResult.results || []) {
+      if (!galleryRow.intro_video_key) continue;
+      countForGallery(galleryRow.id, galleryRow.intro_video_key);
+      files.push({
+        id: `video-${galleryRow.id}`,
+        galleryId: galleryRow.id,
+        galleryTitle: galleryRow.title,
+        kind: "video",
+        filename: galleryRow.intro_video_key.split("/").pop() || "Video introduttivo",
+        storageKey: galleryRow.intro_video_key,
+        sizeBytes: sizeOf(galleryRow.intro_video_key),
+        thumbnailBytes: 0,
+        deletedAt: null,
+        missing: !objectByKey.has(galleryRow.intro_video_key),
+      });
+    }
+    const brandingKeys = [settings?.logo_url, settings?.intro_photo_key].filter(Boolean);
+    const totalBytes = objects.reduce((sum, object) => sum + Number(object.size || 0), 0);
+    const referenceLimitBytes = 10 * 1024 * 1024 * 1024;
+    const activeFiles = files.filter((file) => !file.deletedAt);
+    return responseJson({
+      totalBytes,
+      referenceLimitBytes,
+      estimatedRemainingBytes: Math.max(0, referenceLimitBytes - totalBytes),
+      objectCount: objects.length,
+      photoCount: activeFiles.filter((file) => file.kind === "photo").length,
+      polaroidCount: activeFiles.filter((file) => file.kind === "polaroid").length,
+      introCount: activeFiles.filter((file) => file.kind === "intro").length,
+      videoCount: activeFiles.filter((file) => file.kind === "video").length,
+      trashCount: files.filter((file) => file.deletedAt).length,
+      thumbnailCount: (photoResult.results || []).filter((photo) => photo.thumbnail_key).length,
+      brandingCount: brandingKeys.length,
+      unassignedBytes: objects.filter((object) => !countedKeys.has(object.key)).reduce((sum, object) => sum + Number(object.size || 0), 0),
+      galleries,
+      files,
+      measuredAt: new Date().toISOString(),
+    });
+  }
 
   if (path === "/api/admin/collaborators" && request.method === "GET") {
     const result = await env.DB.prepare("SELECT email,created_at FROM site_admins ORDER BY created_at,email").all();
