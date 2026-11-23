@@ -26,7 +26,7 @@ function publicPage(gallery, settings) {
   const background = safeColor(settings?.background_color, "#0a0805");
   const text = safeColor(settings?.text_color, "#f5f0e8");
   const introPhoto = settings?.intro_photo_key ? `/branding/${encodeURIComponent(settings.intro_photo_key)}` : "";
-  const logo = settings?.logo_url ? `<img class="brand-logo" src="/branding/${encodeURIComponent(settings.logo_url)}" alt="${studio}">` : `<span class="logo">${studio}</span>`;
+  const logo = settings?.logo_url ? `<img class="brand-logo" src="/branding/${encodeURIComponent(settings.logo_url)}" alt="${studio}">` : "";
   const polaroidActive = Boolean(gallery.polaroids?.length) && (!gallery.polaroid_expires_at || gallery.polaroid_expires_at >= new Date().toISOString().slice(0, 10));
   const polaroidLink = polaroidActive ? `/g/${encodeURIComponent(gallery.slug)}/polaroids` : "";
   const categories = [{ key: "famiglia", title: "Foto famiglia" }, { key: "ritratti", title: "Ritratti" }, { key: "balli", title: "Balli" }, { key: "torta", title: "Torta" }, { key: "amici-parenti", title: "Amici e parenti" }];
@@ -58,7 +58,7 @@ function polaroidPage(gallery, settings) {
   const accent = safeColor(settings?.accent_color, "#c9a96e");
   const background = safeColor(settings?.background_color, "#0a0805");
   const text = safeColor(settings?.text_color, "#f5f0e8");
-  const logo = settings?.logo_url ? `<img class="brand-logo" src="/branding/${encodeURIComponent(settings.logo_url)}" alt="${studio}">` : `<span class="logo">${studio}</span>`;
+  const logo = settings?.logo_url ? `<img class="brand-logo" src="/branding/${encodeURIComponent(settings.logo_url)}" alt="${studio}">` : "";
   const cards = gallery.polaroids.map((photo, index) => {
     const source = `/polaroid-media/${encodeURIComponent(photo.id)}`;
     return `<button class="card ${index % 8 === 3 ? "wide" : ""} ${index % 5 === 2 ? "tall" : ""}" data-polaroid="${index}" data-src="${source}" data-download="${source}?download=1" aria-label="Apri la Polaroid ${index + 1}"><span class="picture" style="--photo:url('${source}');--photo-size:cover"></span><span class="number">POLAROID · ${String(index + 1).padStart(3, "0")}</span></button>`;
