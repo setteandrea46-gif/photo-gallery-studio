@@ -116,12 +116,12 @@ async function handleAdminApi(request, env, path) {
     const galleryId = String(form.get("galleryId") || "");
     const files = form.getAll("files");
     const gallery = await env.DB.prepare("SELECT id FROM galleries WHERE id=?").bind(galleryId).first();
-    if (!gallery || files.length < 1 || files.length > 25) return responseJson({ error: "Caricamento non valido (1–25 file)." }, 400);
+    if (!gallery || files.length < 1 || files.length > 25) return responseJson({ error: "Caricamento non valido." }, 400);
     const maximum = await env.DB.prepare("SELECT COALESCE(MAX(sort_order),-1) maximum FROM polaroid_photos WHERE gallery_id=?").bind(galleryId).first();
     let order = Number(maximum?.maximum ?? -1) + 1;
     for (const file of files) {
-      if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 15 * 1024 * 1024) {
-        return responseJson({ error: "Sono accettate immagini JPG, PNG o WebP fino a 15 MB." }, 400);
+      if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+        return responseJson({ error: "Sono accettate immagini JPG, PNG o WebP." }, 400);
       }
       const id = crypto.randomUUID();
       const key = `polaroids/${galleryId}/${id}-${makeSlug(file.name) || "polaroid"}`;
@@ -161,12 +161,12 @@ async function handleAdminApi(request, env, path) {
     const galleryId = String(form.get("galleryId") || "");
     const files = form.getAll("files");
     const gallery = await env.DB.prepare("SELECT id FROM galleries WHERE id=?").bind(galleryId).first();
-    if (!gallery || files.length < 1 || files.length > 25) return responseJson({ error: "Caricamento non valido (1–25 foto)." }, 400);
+    if (!gallery || files.length < 1 || files.length > 25) return responseJson({ error: "Caricamento non valido." }, 400);
     const maximum = await env.DB.prepare("SELECT COALESCE(MAX(sort_order),-1) maximum FROM intro_photos WHERE gallery_id=?").bind(galleryId).first();
     let order = Number(maximum?.maximum ?? -1) + 1;
     for (const file of files) {
-      if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 15 * 1024 * 1024) {
-        return responseJson({ error: "Sono accettate immagini JPG, PNG o WebP fino a 15 MB." }, 400);
+      if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+        return responseJson({ error: "Sono accettate immagini JPG, PNG o WebP." }, 400);
       }
       const id = crypto.randomUUID();
       const key = `intro-photos/${galleryId}/${id}-${makeSlug(file.name) || "intro"}`;
@@ -289,12 +289,12 @@ async function handleAdminApi(request, env, path) {
     const form = await request.formData();
     const galleryId = String(form.get("galleryId") || "");
     const files = form.getAll("files");
-    if (!galleryId || files.length < 1 || files.length > 25) return responseJson({ error: "Caricamento non valido (1–25 file)." }, 400);
+    if (!galleryId || files.length < 1 || files.length > 25) return responseJson({ error: "Caricamento non valido." }, 400);
     const maximum = await env.DB.prepare("SELECT COALESCE(MAX(sort_order),-1) maximum FROM photos WHERE gallery_id=?").bind(galleryId).first();
     let order = Number(maximum?.maximum || -1) + 1;
     for (const file of files) {
-      if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 15 * 1024 * 1024) {
-        return responseJson({ error: "Sono accettate immagini JPG, PNG o WebP fino a 15 MB." }, 400);
+      if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+        return responseJson({ error: "Sono accettate immagini JPG, PNG o WebP." }, 400);
       }
       const id = crypto.randomUUID();
       const key = `galleries/${galleryId}/${id}-${makeSlug(file.name) || "photo"}`;
@@ -426,6 +426,13 @@ export default {
         const expires = Date.now() + 24 * 60 * 60 * 1000;
         const signature = await digest(`${item.password_hash}:${item.slug}:${expires}`);
         return new Response(null, { status: 303, headers: { location: `/g/${item.slug}/view-night`, "set-cookie": `gallery_${item.slug}=${expires}.${signature}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400` } });
+      }
+
+      const stableEventMatch = path.match(/^\/evento\/([^/]+)$/);
+      if (stableEventMatch) {
+        const gallery = await env.DB.prepare("SELECT slug FROM galleries WHERE id=?").bind(stableEventMatch[1]).first();
+        if (!gallery) return new Response("Galleria non disponibile", { status: 404 });
+        return Response.redirect(new URL(`/g/${gallery.slug}/view-night`, request.url), 302);
       }
 
       const mediaMatch = path.match(/^\/media\/(.+)$/);
