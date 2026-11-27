@@ -602,6 +602,8 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     try {
+      if (path === "/brand/alessandro-cipri-white.png") return embeddedPngResponse(ALESSANDRO_CIPRI_LOGO_WHITE);
+      if (path === "/brand/alessandro-cipri-black.png") return embeddedPngResponse(ALESSANDRO_CIPRI_LOGO_BLACK);
       if (!path.startsWith("/media/") && !path.startsWith("/thumbnail/") && !path.startsWith("/intro-media/") && !path.startsWith("/polaroid-media/") && !path.startsWith("/branding/")) {
         await cleanupExpiredGalleries(env);
       }
