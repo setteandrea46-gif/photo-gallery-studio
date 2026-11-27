@@ -1,6 +1,7 @@
 function publicClient() {
   return `
 const one=(selector)=>document.querySelector(selector), intro=one('#intro'), mobileCover=one('#mobileCover'), lightbox=one('#lightbox');
+if('scrollRestoration'in history)history.scrollRestoration='manual';
 const cards=[...document.querySelectorAll('[data-photo]')];
 const slides=[...document.querySelectorAll('.intro-slide')];
 let active=0, selecting=false, selected=new Set(), touchStart=0, introTouchStartX=0, introTouchStartY=0, slideIndex=0, slideTimer=null;
@@ -10,8 +11,8 @@ if('IntersectionObserver'in window){const coverObserver=new IntersectionObserver
 if(slides.length>1)slideTimer=setInterval(()=>{slides[slideIndex].classList.remove('active');slideIndex=(slideIndex+1)%slides.length;slides[slideIndex].classList.add('active')},2000);
 function stopSlides(){if(slideTimer){clearInterval(slideTimer);slideTimer=null}}
 let introClosing=false;
-function closeIntro(){if(introClosing)return;introClosing=true;stopSlides();if(matchMedia('(max-width:620px)').matches&&mobileCover){intro.classList.add('leaving');setTimeout(()=>{mobileCover.classList.add('revealed');mobileCover.scrollIntoView({behavior:'smooth',block:'start'})},420);setTimeout(()=>{introClosing=false},1200);return}intro.classList.add('hide');setTimeout(()=>intro.remove(),1050)}
-one('#enter').onclick=closeIntro;one('#skip').onclick=closeIntro;one('#introPhotos').onclick=closeIntro;one('#story').onclick=()=>{if(matchMedia('(max-width:620px)').matches&&intro)intro.scrollIntoView({behavior:'smooth',block:'start'});else location.reload()};
+function closeIntro(){if(introClosing)return;introClosing=true;stopSlides();if(matchMedia('(max-width:620px)').matches&&mobileCover){intro.classList.add('leaving');setTimeout(()=>{intro.remove();mobileCover.classList.add('revealed');mobileCover.scrollIntoView({behavior:'auto',block:'start'})},420);return}intro.classList.add('hide');setTimeout(()=>intro.remove(),1050)}
+one('#enter').onclick=closeIntro;one('#skip').onclick=closeIntro;one('#introPhotos').onclick=closeIntro;one('#story').onclick=()=>{scrollTo(0,0);location.reload()};
 intro.addEventListener('touchstart',event=>{introTouchStartX=event.touches[0].clientX;introTouchStartY=event.touches[0].clientY},{passive:true});
 intro.addEventListener('touchend',event=>{const deltaY=event.changedTouches[0].clientY-introTouchStartY,deltaX=event.changedTouches[0].clientX-introTouchStartX;if(deltaY<-65&&Math.abs(deltaX)<100)closeIntro()},{passive:true});
 function position(index){index%=12;return{x:(index%4)*33.333,y:Math.floor(index/4)*50}}
